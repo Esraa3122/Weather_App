@@ -1,0 +1,161 @@
+name: Breeze CI & Releases
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: breeze-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Check formatting, analyze and run Flutter tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the version and release target
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '/^version: / {split($2,v,"[+]");print v[1]}' pubspec.yaml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          tag="v$version"
+          publish=false
+          # Publish only new versions from main or a matching tag on main.
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+              [[ "$GITHUB_REF_NAME" == "$tag" ]] || { echo "::error::Tag and pubspec version differ"; exit 1; }
+              git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+              publish=true
+            elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
+              if ! git show-ref --verify --quiet "refs/tags/$tag"; then
+                publish=true
+              elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$(git rev-list -n1 "$tag")" == "$GITHUB_SHA" ]]; then
+                publish=true
+              fi
+            fi
+          fi
+          echo "release=$publish" >> "$GITHUB_OUTPUT"
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          flutter-version: '3.41.9'
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Check screenshots linked from README
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import re
+          images = re.findall(r'<img[^>]* src="(screenshots/[^"]+)"', Path('README.md').read_text())
+          assert images and all(Path(image).is_file() for image in images), images
+          PYTHON
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze --no-pub
+      - run: flutter test --no-pub --reporter expanded
+
+  build:
+    name: Build Android demo and web preview
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          flutter-version: '3.41.9'
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Package the web preview
+        run: |
+          flutter build web --release --no-pub --no-web-resources-cdn --no-wasm-dry-run
+          python3 tools/package_web.py
+      # The project uses the debug signing key for demonstration APKs.
+      - name: Build installable Android demo
+        run: |
+          flutter build apk --release --no-pub
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          test -s "$apk"
+          unzip -tq "$apk"
+          cp "$apk" build/distribution/Breeze-Android.apk
+      - name: Write SHA-256 checksums
+        working-directory: build/distribution
+        run: sha256sum Breeze-Android.apk Breeze-Web.zip > SHA256SUMS.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: breeze-packages
+          path: build/distribution/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    if: github.repository == 'Esraa3122/Weather_App' && needs.verify.outputs.release == 'true' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-breeze-${{ needs.verify.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      # The publishing job never checks out or executes application code.
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: breeze-packages
+          path: dist
+      - name: Publish new version without replacing existing releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists. Skipping."
+            exit 0
+          fi
+          sha256sum -c SHA256SUMS.txt
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          **Breeze** brings current weather, hourly forecasts and a seven-day outlook to Android and the web. Switch between English and Arabic, save cities and read a briefing in each city's local time.
+
+          - **Breeze-Android.apk** is an installable demo signed with a temporary debug key. An older demo may need to be uninstalled first.
+          - **Breeze-Web.zip** includes a web preview. Extract it and run `Start-Web.bat` on Windows or `python3 start.py` on macOS or Linux. Python 3.9+ is required.
+          - **SHA256SUMS.txt** contains checksums for both packages.
+
+          تحتاج التوقعات الجديدة لاتصال بالإنترنت. اضغط على اسم المدينة للبحث أو اختيار موقعك، وعلى النجمة لحفظ المدينة. من الإعدادات يمكنك تغيير اللغة ووحدة الحرارة.
+
+          Weather by [Open-Meteo](https://open-meteo.com/) · GeoNames · CAMS. Non-commercial demonstration.
+          NOTES
+          gh release create "$tag" Breeze-Android.apk Breeze-Web.zip SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "Breeze $tag" \
+            --notes-file "$RUNNER_TEMP/notes.md"
