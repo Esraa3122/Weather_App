@@ -1,60 +1,81 @@
-class WeatherModel {
-  final String cityName;
-  final DateTime date;
-  final String? image;
-  final double temp;
-  final double maxTemp;
-  final double minTemp;
-  final String weatherCondition;
-  WeatherModel({
-    required this.cityName,
-    required this.date,
-    this.image,
-    required this.temp,
-    required this.maxTemp,
-    required this.minTemp,
-    required this.weatherCondition,
-  });
+import 'package:weather_app/models/city_model.dart';
+import 'package:weather_app/models/forecast_model.dart';
 
-  factory WeatherModel.fromJson(json) {
-    return WeatherModel(
-      cityName: json['location']['name'],
-      date: DateTime.parse(json['current']['last_updated']),
-      temp: json['forecast']['forecastday'][0]['day']['avgtemp_c'],
-      // tempF: json['forecast']['forecastday'][0]['day']['avgtemp_f'],
-      maxTemp: json['forecast']['forecastday'][0]['day']['maxtemp_c'],
-      // maxTempF: json['forecast']['forecastday'][0]['day']['maxtemp_f'],
-      minTemp: json['forecast']['forecastday'][0]['day']['mintemp_c'],
-      // minTempF: json['forecast']['forecastday'][0]['day']['mintemp_f'],
-      weatherCondition: json['forecast']['forecastday'][0]['day']['condition']['text'],
-      image: json['forecast']['forecastday'][0]['day']['condition']['icon'],
-      
+class WeatherModel {
+  final CityModel city;
+  final DateTime date;
+  final String timezone;
+  final bool isDay;
+  final double temp, feelsLike;
+  final int code;
+  final num? humidity, pressure, wind, direction, gusts, cloud, precipitation;
+  final List<HourModel> hours;
+  final List<DayModel> days;
+  final AirModel? air;
+  final bool cached, loadingAir;
+
+  String get cityName => city.name;
+  double get maxTemp => days.first.maxTemp;
+  double get minTemp => days.first.minTemp;
+  List<HourModel> get upcoming => hours
+      .skipWhile((h) => h.time.isBefore(date.copyWith(minute: 0)))
+      .take(24)
+      .toList();
+  List<HourModel> forDay(DayModel day) =>
+      hours.where((h) => h.time.copyWith(hour: 0) == day.date).toList();
+
+  WeatherModel._(
+    this.city,
+    this.timezone,
+    this.hours,
+    this.days,
+    this.air,
+    this.cached,
+    this.loadingAir,
+    Map<String, dynamic> current,
+  ) : date = cityTime(current['time']),
+      isDay = current['is_day'] == 1,
+      temp = (current['temperature_2m'] as num).toDouble(),
+      feelsLike = (current['apparent_temperature'] as num).toDouble(),
+      code = current['weather_code'],
+      humidity = current['relative_humidity_2m'],
+      pressure = current['pressure_msl'],
+      wind = current['wind_speed_10m'],
+      direction = current['wind_direction_10m'],
+      gusts = current['wind_gusts_10m'],
+      cloud = current['cloud_cover'],
+      precipitation = current['precipitation'];
+
+  factory WeatherModel.fromJson(
+    Map<String, dynamic> json, {
+    required CityModel city,
+    bool cached = false,
+    bool loadingAir = false,
+  }) {
+    final hourly = json['hourly'], daily = json['daily'], air = json['air'];
+    final days = List.generate(
+      daily['time'].length,
+      (i) => DayModel.fromJson(daily, i),
     );
+    final hours = List.generate(
+      hourly['time'].length,
+      (i) => HourModel.fromJson(hourly, i),
+    );
+    final weather = WeatherModel._(
+      city,
+      json['timezone'],
+      hours,
+      days,
+      air is Map<String, dynamic> && air['us_aqi'] is num
+          ? AirModel.fromJson(air)
+          : null,
+      cached,
+      loadingAir,
+      json['current'],
+    );
+    if (days.isEmpty || weather.upcoming.isEmpty) {
+      throw const FormatException('Empty forecast');
+    }
+    return weather;
   }
 }
-
-
-/* "humidity ==> الرطوبة
-
-"pressure_mb": 1020, ==. الضغط بالميليبار
-
-"uv": 0, == مؤشر الأشعة فوق البنفسجية
-  
-  "air_quality": {
-"co": 707.85,
-"no2": 67.35,
-"o3": 1,
-"so2": 168.95,
-"pm2_5": 82.55,
-"pm10": 174.75,
-"us-epa-index": 4,
-"gb-defra-index": 10
-}
-
-"daily_will_it_rain": 0,
-"daily_chance_of_rain": 0,
-"daily_will_it_snow": 0,
-"daily_chance_of_snow": 0,
-
-
-*/
